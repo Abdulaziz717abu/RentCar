@@ -2,7 +2,7 @@
   "settings": {
     "deliveryFeeUsd": 10,
     "usdRate": 12029.22,
-    "pickupAddress": "Toshkent sh. (manzilni admin paneldan yozing)",
+    "pickupAddress": "Toshkent sh. coddy capm ganga",
     "adminChatId": 7267051930
   },
   "cars": [
@@ -35,7 +35,7 @@
       "name": "Chevrolet Cobalt",
       "category": "Sedan",
       "tier": "ekonom",
-      "priceUsd": 28,
+      "priceUsd": 1,
       "seats": 5,
       "gear": "Avtomat",
       "fuel": "Benzin",
@@ -271,7 +271,27 @@
       "available": true
     }
   ],
-  "users": [],
+  "users": [
+    {
+      "id": "b1550c97adb32d67",
+      "name": "yuikkbv",
+      "phone": "+998111929839",
+      "email": "",
+      "role": "user",
+      "status": "pending",
+      "passwordHash": "32fe3ca66fdcd8cdef38bb9948cd8854:8d1158eea987acb05d94681831c5322968167c7b634e92901f2252b114f10b3d",
+      "createdAt": "2026-12-01T04:30:01.334Z",
+      "lastLogin": "2026-12-01T04:30:01.334Z"
+    }
+  ],
   "bookings": [],
-  "notifications": []
+  "notifications": [
+    {
+      "id": "3138c0c91e50b14a",
+      "type": "request",
+      "message": "🙋 Ruxsat so'rovi: yuikkbv, +998111929839",
+      "read": false,
+      "createdAt": "2026-12-01T04:30:01.334Z"
+    }
+  ]
 }
