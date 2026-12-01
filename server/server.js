@@ -51,7 +51,9 @@ function createSession(userId) {
 function dropSessions(userId) {
   for (const [t, s] of sessions) if (s.userId === userId) sessions.delete(t);
 }
-const adminUser = { id: "admin", name: "Admin", phone: ADMIN_PHONE, role: "admin", status: "approved" };
+// bosh admin (.env dagi raqam). Paroli saytdan o'zgartirilsa, hash db.ownerPasswordHash da saqlanadi
+const adminUser = { id: "admin", name: "Bosh admin", phone: ADMIN_PHONE, role: "admin", owner: true, status: "approved" };
+const ADMIN_MIN = 6; // admin paroli uchun eng kam uzunlik
 
 class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -72,7 +74,10 @@ async function tg(method, body) {
       signal: AbortSignal.timeout(40000),
     });
     return await r.json();
-  } catch { return null; }
+  } catch (e) {
+    // haqiqiy sababni ko'rsatamiz (token chiqmasligi uchun faqat xato kodi)
+    return { ok: false, description: "Telegramga ulanib bo'lmadi (" + (e.cause?.code || e.name) + ")" };
+  }
 }
 function notify(type, message) {
   db.notifications.unshift({ id: newId(), type, message, read: false, createdAt: now() });
@@ -103,8 +108,28 @@ const keyboard = {
 const waitingForAdmin = new Set(); // adminga xabar yozayotganlar
 const supportChats = new Map(); // admindagi xabar id -> mijoz chat id
 
+// olib ketish joyi xaritasi (admin botga joylashuv yuborib o'rnatadi)
+const sendPickupMap = (chat) => db.settings.pickupLocation && tg("sendLocation", { chat_id: chat, ...db.settings.pickupLocation });
+
+async function handleLocation(msg) {
+  if (msg.chat.id !== db.settings.adminChatId) return; // faqat admin chati o'rnata oladi
+  const { latitude, longitude } = msg.location;
+  const say = (t) => tg("sendMessage", { chat_id: msg.chat.id, text: t, reply_markup: keyboard });
+  // admin mijoz xabariga Reply qilib joylashuv yuborsa, u faqat o'sha mijozga boradi
+  const customer = supportChats.get(msg.reply_to_message?.message_id);
+  if (customer) {
+    const sent = await tg("sendLocation", { chat_id: customer, latitude, longitude });
+    return say(sent?.ok ? "✅ Joylashuv mijozga yuborildi" : "⚠️ Joylashuv yuborilmadi");
+  }
+  db.settings.pickupLocation = { latitude, longitude };
+  save();
+  return say("✅ Olib ketish joylashuvi saqlandi. Endi \"Manzil 📍\" tugmasida shu xarita chiqadi.");
+}
+
 async function handleMessage(msg) {
-  if (!msg?.text || msg.chat.type !== "private") return;
+  if (msg?.chat.type !== "private") return;
+  if (msg.location) return handleLocation(msg);
+  if (!msg.text) return;
   const [cmd, arg] = msg.text.trim().split(/\s+/);
   const chat = msg.chat.id;
   const reply = (t) => tg("sendMessage", { chat_id: chat, text: t, reply_markup: keyboard });
@@ -128,7 +153,10 @@ async function handleMessage(msg) {
       .map((c) => `🚘 ${c.name}: $${c.priceUsd} (${Math.round(c.priceUsd * db.settings.usdRate).toLocaleString("ru-RU")} so'm) / kun`);
     return reply(list.join("\n") || "Hozircha bo'sh mashina yo'q.");
   }
-  if (msg.text === BTN.address) return reply("📍 " + db.settings.pickupAddress);
+  if (msg.text === BTN.address) {
+    await reply("📍 " + db.settings.pickupAddress);
+    return sendPickupMap(chat);
+  }
   if (msg.text === BTN.help) return reply(`1. Saytda ro'yxatdan o'ting.\n2. Mashina va sanani tanlang.\n3. O'zingiz olib keting yoki yetkazib berishni tanlang (+$${db.settings.deliveryFeeUsd}).\n4. Admin tasdig'ini kuting.`);
 
   if (waitingForAdmin.has(chat) && !msg.text.startsWith("/")) {
@@ -150,22 +178,26 @@ async function handleMessage(msg) {
   if (!booking) return reply("Assalomu alaykum! Golden Cars Rent botiga xush kelibsiz. Saytda bron qiling va \"Telegramda ochish\" tugmasini bosing.");
   if (booking.status === "cancelled") return reply("Bu bron bekor qilingan.");
   const state = booking.status === "confirmed" ? "✅ Tasdiqlangan" : booking.status === "done" ? "🏆 Yakunlangan" : "⏳ Admin tasdig'i kutilmoqda";
-  return reply(`${bookingText(booking)}\n\n${state}\n📍 Olib ketish manzili: ${db.settings.pickupAddress}\n🪪 Pasport va haydovchilik guvohnomasini olib keling.`);
+  await reply(`${bookingText(booking)}\n\n${state}\n📍 Olib ketish manzili: ${db.settings.pickupAddress}\n🪪 Pasport va haydovchilik guvohnomasini olib keling.`);
+  if (!booking.delivery) return sendPickupMap(chat);
 }
 async function startBot() {
   const me = await tg("getMe");
   if (!me?.ok) return console.log("⚠️  Telegram bot ulanmadi: " + (me?.description || "internet yoki tokenni tekshiring") + ". 30 soniyadan keyin qayta urinaman."), setTimeout(startBot, 30000);
   botUsername = me.result.username;
   console.log("🤖 Bot ulandi: @" + botUsername);
-  let offset = 0;
+  let offset = 0, broken = false;
   for (;;) {
     const res = await tg("getUpdates", { offset, timeout: 30 });
     if (!res?.ok) {
       // 409: bot boshqa dasturda ham ishlayapti yoki unga webhook o'rnatilgan
-      console.log("⚠️  Bot xabarlarni ololmayapti: " + (res?.description || "internet aloqasi yo'q"));
+      console.log("⚠️  Bot xabarlarni ololmayapti: " + (res?.description || "noma'lum xato"));
+      broken = true;
       await new Promise((r) => setTimeout(r, 5000));
       continue;
     }
+    if (broken) console.log("✅ Aloqa tiklandi, bot yana ishlayapti");
+    broken = false;
     for (const u of res.result) {
       offset = u.update_id + 1;
       try { await handleMessage(u.message); } catch (e) { console.error(e.message); }
@@ -220,7 +252,8 @@ route("POST", "/api/login", "public", ({ body, ip }) => {
   if (a && a.count >= 5 && Date.now() < a.until) fail(429, "Juda ko'p urinish. 5 daqiqadan keyin qayta urining");
   let user = null;
   if (phone === cleanPhone(ADMIN_PHONE)) {
-    if (same(password, ADMIN_PASSWORD)) user = adminUser;
+    const ok = db.ownerPasswordHash ? checkPassword(password, db.ownerPasswordHash) : same(password, ADMIN_PASSWORD);
+    if (ok) user = adminUser;
   } else {
     const found = db.users.find((u) => u.phone === phone);
     if (found && checkPassword(password, found.passwordHash)) user = found;
@@ -233,7 +266,7 @@ route("POST", "/api/login", "public", ({ body, ip }) => {
   attempts.delete(key);
   if (user.mustChange && Date.now() > user.tempExpires) fail(403, "Vaqtinchalik parol muddati tugagan. Admindan yangisini so'rang");
   if (user.status === "blocked") fail(403, "Akkauntingiz bloklangan");
-  if (user.role !== "admin") { user.lastLogin = now(); save(); }
+  if (user !== adminUser) { user.lastLogin = now(); save(); }
   return { token: createSession(user.id), user: publicUser(user) };
 });
 
@@ -241,16 +274,34 @@ route("POST", "/api/logout", "any", ({ token }) => { sessions.delete(token); ret
 route("GET", "/api/me", "any", ({ user }) => ({ user: publicUser(user) }));
 
 route("POST", "/api/change-password", "any", ({ user, body, token }) => {
-  if (user.role !== "user" || !user.mustChange) fail(403, "Parolni almashtirish talab qilinmagan");
+  const forced = Boolean(user.mustChange);
+  // oddiy foydalanuvchi faqat vaqtinchalik paroldan keyin; admin istalgan payt (eski parol bilan)
+  if (!forced && user.role !== "admin") fail(403, "Parolni almashtirish talab qilinmagan");
   if (user.status === "blocked") fail(403, "Akkauntingiz bloklangan");
-  if (Date.now() > user.tempExpires) fail(403, "Vaqtinchalik parol muddati tugagan. Admindan yangisini so'rang");
+  if (forced && Date.now() > user.tempExpires) fail(403, "Vaqtinchalik parol muddati tugagan. Admindan yangisini so'rang");
   const password = String(body.password || "");
-  if (password.length < 4 || password.length > 64) fail(400, "Parol kamida 4 ta belgi bo'lsin");
-  if (checkPassword(password, user.passwordHash)) fail(400, "Vaqtinchalik paroldan boshqa parol tanlang");
-  user.passwordHash = hashPassword(password);
-  delete user.mustChange;
-  delete user.tempExpires;
-  dropSessions(user.id);
+  const min = user.role === "admin" ? ADMIN_MIN : 4;
+  if (password.length < min || password.length > 64) fail(400, `Parol kamida ${min} ta belgi bo'lsin`);
+  const stored = user.owner ? db.ownerPasswordHash : user.passwordHash;
+  const matches = (p) => (stored ? checkPassword(p, stored) : same(p, ADMIN_PASSWORD));
+  if (!forced) {
+    const key = "change:" + user.id;
+    const a = attempts.get(key);
+    if (a && a.count >= 5 && Date.now() < a.until) fail(429, "Juda ko'p urinish. 5 daqiqadan keyin qayta urining");
+    if (!matches(String(body.oldPassword || "").slice(0, 64))) {
+      attempts.set(key, { count: a && Date.now() < a.until ? a.count + 1 : 1, until: Date.now() + 5 * 60e3 });
+      fail(400, "Eski parol noto'g'ri");
+    }
+    attempts.delete(key);
+  }
+  if (matches(password)) fail(400, "Yangi parol eskisidan farq qilsin");
+  if (user.owner) db.ownerPasswordHash = hashPassword(password);
+  else {
+    user.passwordHash = hashPassword(password);
+    delete user.mustChange;
+    delete user.tempExpires;
+  }
+  dropSessions(user.id); // boshqa qurilmalardagi kirishlar yopiladi
   sessions.set(token, { userId: user.id, expires: Date.now() + WEEK });
   save();
   return { user: publicUser(user) };
@@ -297,15 +348,19 @@ route("PATCH", "/api/bookings/:id/cancel", "user", ({ user, params }) => {
 
 // ---------- admin ----------
 route("GET", "/api/admin/data", "admin", () => ({
-  users: db.users.map(publicUser),
+  users: db.users.filter((u) => u.role !== "admin").map(publicUser),
+  admins: [adminUser, ...db.users.filter((u) => u.role === "admin")].map(publicUser),
   bookings: db.bookings,
   notifications: db.notifications,
   cars: db.cars,
   settings: { ...db.settings, adminChatId: undefined, telegramLinked: Boolean(db.settings.adminChatId), botUsername },
 }));
 
+// bu yo'llar faqat oddiy foydalanuvchilar uchun: adminga ular orqali tegib bo'lmaydi
+const findClient = (id) => db.users.find((x) => x.id === id && x.role !== "admin") || fail(404, "Foydalanuvchi topilmadi");
+
 route("PATCH", "/api/admin/users/:id", "admin", ({ params, body }) => {
-  const u = db.users.find((x) => x.id === params[0]) || fail(404, "Foydalanuvchi topilmadi");
+  const u = findClient(params[0]);
   if (body.status !== undefined) {
     if (!["approved", "pending", "blocked"].includes(body.status)) fail(400, "Holat noto'g'ri");
     u.status = body.status;
@@ -316,7 +371,7 @@ route("PATCH", "/api/admin/users/:id", "admin", ({ params, body }) => {
 
 // vaqtinchalik parol: faqat shu javobda bir marta ko'rinadi, bazada faqat hash saqlanadi
 route("POST", "/api/admin/users/:id/temp-password", "admin", ({ params }) => {
-  const u = db.users.find((x) => x.id === params[0]) || fail(404, "Foydalanuvchi topilmadi");
+  const u = findClient(params[0]);
   const chars = "abcdefghjkmnpqrstuvwxyz23456789";
   const password = Array.from({ length: 8 }, () => chars[crypto.randomInt(chars.length)]).join("");
   u.passwordHash = hashPassword(password);
@@ -328,6 +383,7 @@ route("POST", "/api/admin/users/:id/temp-password", "admin", ({ params }) => {
 });
 
 route("DELETE", "/api/admin/users/:id", "admin", ({ params }) => {
+  findClient(params[0]);
   db.users = db.users.filter((u) => u.id !== params[0]);
   db.bookings.forEach((b) => { if (b.userId === params[0] && ["new", "confirmed"].includes(b.status)) b.status = "cancelled"; });
   dropSessions(params[0]);
@@ -340,6 +396,39 @@ route("PATCH", "/api/admin/bookings/:id", "admin", ({ params, body }) => {
   const allowed = { new: ["confirmed", "cancelled"], confirmed: ["done", "cancelled"] };
   if (!allowed[b.status]?.includes(body.status)) fail(400, "Holatni o'zgartirib bo'lmaydi");
   b.status = body.status;
+  save();
+  return { ok: true };
+});
+
+// ---------- adminlarni boshqarish (faqat bosh admin) ----------
+route("POST", "/api/admin/admins", "owner", ({ body }) => {
+  const phone = cleanPhone(body.phone);
+  if (!/^\+998\d{9}$/.test(phone)) fail(400, "Telefon raqam to'liq emas");
+  if (phone === cleanPhone(ADMIN_PHONE)) fail(409, "Bu bosh adminning raqami");
+  const found = db.users.find((u) => u.phone === phone);
+  if (found) {
+    if (found.role === "admin") fail(409, "Bu raqam allaqachon admin");
+    // raqam egasi tekshirilmaydi, shuning uchun bosh admin ismni ko'rib tasdiqlashi shart
+    if (body.promote !== true) return { exists: { name: found.name, phone } };
+    found.role = "admin";
+    found.status = "approved";
+    dropSessions(found.id);
+  } else {
+    const name = text(body.name, 60), password = String(body.password || "");
+    if (name.length < 2) fail(400, "Admin ismini kiriting");
+    if (password.length < ADMIN_MIN || password.length > 64) fail(400, `Parol kamida ${ADMIN_MIN} ta belgi bo'lsin`);
+    // yangi admin birinchi kirishda parolni o'ziniki bilan almashtiradi
+    db.users.push({ id: newId(), name, phone, email: "", role: "admin", status: "approved", passwordHash: hashPassword(password), mustChange: true, tempExpires: Date.now() + 24 * 3600e3, createdAt: now(), lastLogin: null });
+  }
+  save();
+  return { ok: true };
+});
+route("DELETE", "/api/admin/admins/:id", "owner", ({ params }) => {
+  const u = db.users.find((x) => x.id === params[0] && x.role === "admin") || fail(404, "Admin topilmadi");
+  u.role = "user"; // akkaunt o'chmaydi, oddiy foydalanuvchiga aylanadi
+  // hech qachon o'z parolini o'rnatmagan admin akkaunti butunlay o'chiriladi
+  if (u.mustChange && !u.lastLogin) db.users = db.users.filter((x) => x !== u);
+  dropSessions(u.id);
   save();
   return { ok: true };
 });
@@ -418,7 +507,8 @@ http.createServer(async (req, res) => {
     if (s && s.expires > Date.now()) user = s.userId === "admin" ? adminUser : db.users.find((u) => u.id === s.userId);
     if (found.access !== "public") {
       if (!user) fail(401, "Avval tizimga kiring");
-      if (found.access === "admin" && user.role !== "admin") fail(403, "Faqat admin uchun");
+      if (["admin", "owner"].includes(found.access) && (user.role !== "admin" || user.mustChange)) fail(403, "Faqat admin uchun");
+      if (found.access === "owner" && !user.owner) fail(403, "Faqat bosh admin uchun");
       if (found.access === "user" && (user.role !== "user" || user.status !== "approved" || user.mustChange)) fail(403, "Admin ruxsati kerak");
     }
     const body = ["POST", "PATCH"].includes(req.method) ? await readBody(req) : {};
