@@ -1,9 +1,9 @@
 {
   "settings": {
     "deliveryFeeUsd": 10,
-    "usdRate": 11971.64,
+    "usdRate": 12029.22,
     "pickupAddress": "Toshkent sh. (manzilni admin paneldan yozing)",
-    "adminChatId": null
+    "adminChatId": 7267051930
   },
   "cars": [
     {
